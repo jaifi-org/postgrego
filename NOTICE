@@ -1,0 +1,13 @@
+Postgrego
+Copyright 2026 Postgrego contributors
+
+This product is licensed under the Apache License, Version 2.0. See LICENSE
+for the full license text.
+
+Third-party software and its licenses are listed in THIRD-PARTY.md. The
+vendored security-audit skill under .opencode/skills/security-audit is
+Copyright (c) 2025-2026 Cloudflare, Inc. and is distributed under the MIT
+License; its license text is kept in that directory.
+
+Postgrego is a generic PostgreSQL + Go template. It is not a fork of, and is
+not affiliated with, Supabase, Inc.

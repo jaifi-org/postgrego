@@ -1,0 +1,246 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Segunda-feira: varredura de segredos no histórico completo (job `secrets`).
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+
+jobs:
+  go:
+    name: Go (gofmt, vet, test, build)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core-api
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: core-api/go.sum
+      - name: go mod verify
+        run: go mod verify
+      - name: gofmt (falha se houver arquivo fora do padrão)
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "::error::arquivos fora do gofmt:"
+            echo "$out"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race ./...
+      - name: go build
+        run: go build ./...
+
+  integration:
+    name: Integração (Postgres 17 + migrations + testes)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: core-api/go.sum
+      - name: Baixa o goose verificado (checksum do release)
+        run: ./scripts/fetch-goose.sh
+      - name: Postgres descartável + init/ + migrations + go test
+        run: ./scripts/ci-integration.sh
+
+  compose:
+    name: Compose (config e digests)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: docker compose config
+        run: docker compose config -q
+      - name: Toda imagem externa pinada por digest
+        run: |
+          docker compose config --format json > "$RUNNER_TEMP/compose.json"
+          python3 - "$RUNNER_TEMP/compose.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              config = json.load(fh)
+
+          bad = []
+          for name, svc in config.get("services", {}).items():
+              # Serviços com build: imagem construída localmente, não externa.
+              if "build" in svc:
+                  continue
+              image = svc.get("image", "")
+              if "@sha256:" not in image:
+                  bad.append(f"{name}: {image or '<sem image>'}")
+
+          if bad:
+              print("::error::imagens externas sem digest fixo (@sha256:):")
+              for item in bad:
+                  print(f"  - {item}")
+              sys.exit(1)
+          print("ok: todas as imagens externas estão pinadas por digest")
+          PY
+
+  shellcheck:
+    name: ShellCheck (scripts e init)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck --severity=warning --external-sources scripts/*.sh init/*.sh
+
+  secrets:
+    name: Segredos (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (histórico completo)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Instala gitleaks (v8.30.1, verificado pelo proxy Go)
+        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+      - name: gitleaks (diff no PR/push, histórico completo no schedule)
+        run: |
+          case "${{ github.event_name }}" in
+            pull_request)
+              git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+              log_opts="origin/${{ github.base_ref }}..HEAD"
+              ;;
+            push)
+              before="${{ github.event.before }}"
+              if printf '%s' "$before" | grep -Eq '^0+$'; then
+                log_opts="--all"
+              else
+                log_opts="$before..${{ github.sha }}"
+              fi
+              ;;
+            *)
+              log_opts="--all"
+              ;;
+          esac
+          echo "gitleaks log-opts: $log_opts"
+          gitleaks detect --source . --log-opts="$log_opts" --redact --no-banner --exit-code 1
+
+  vuln:
+    name: Vulnerabilidades (govulncheck)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core-api
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: core-api/go.sum
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  image:
+    name: Imagem (build, Trivy, SBOM)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (carrega no daemon para o Trivy)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./core-api
+          load: true
+          push: false
+          # Attestations só existem para push; com load:true o exporter é docker.
+          provenance: false
+          tags: postgrego/core-api:ci
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=core-api
+          cache-to: type=gha,mode=max,scope=core-api
+      - name: Trivy (falha em HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: postgrego/core-api:ci
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: "1"
+          version: v0.77.0
+      - name: SBOM CycloneDX
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: postgrego/core-api:ci
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: "0"
+          version: v0.77.0
+      - name: Publica o SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-core-api
+          path: sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 30

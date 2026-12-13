@@ -1,0 +1,285 @@
+# Postgrego — plataforma de dados (template)
+#
+# 2 containers: postgres + core-api.
+# Produto/worker ficam em containers separados, fora deste template.
+#
+# Tudo que identifica a instalação vem do ambiente (ou do `.env`, lido
+# automaticamente pelo Compose). Os defaults abaixo formam uma instalação
+# local neutra; para produção, defina POSTGREGO_PROJECT, POSTGREGO_TZ,
+# POSTGREGO_TRUSTED_ORIGINS, POSTGREGO_PUBLIC_URL etc.
+#
+#   POSTGREGO_PROJECT     prefixo de containers, volumes e redes (default: postgrego)
+#   POSTGREGO_PORT        porta loopback do core-api (default: 8080)
+#   POSTGREGO_EDGE_SUBNET sub-rede da rede de borda (default: 172.30.0.0/24)
+#   CORE_API_EDGE_IP      IP fixo do core-api na borda (default: 172.30.0.10)
+#
+# O core-api publica 127.0.0.1:${POSTGREGO_PORT}:8080 para desenvolvimento e
+# smoke test local. Em produção o core-api é alcançado pelo proxy (Caddy/nginx)
+# na rede de borda; se a porta loopback não for desejada, sobrescreva o serviço
+# em um `docker-compose.override.yml` com `ports: !reset []` (não remova a rede
+# `edge`).
+
+name: ${POSTGREGO_PROJECT:-postgrego}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+    container_name: ${POSTGREGO_PROJECT:-postgrego}-postgres
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      # ICU + checksums: collation correta para o locale do projeto e detecção
+      # de corrupção. POSTGREGO_ICU_LOCALE usa o formato ICU (ex.: en-US,
+      # pt-BR). Só tem efeito na primeira inicialização do volume.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale-provider=icu --icu-locale=${POSTGREGO_ICU_LOCALE:-en-US} --data-checksums"
+      TZ: ${POSTGREGO_TZ:-UTC}
+      PGTZ: ${POSTGREGO_TZ:-UTC}
+    command:
+      - postgres
+      # --- conexões e memória (orçamento: shared_buffers + 50*work_mem*2 < 70% de 1g) ---
+      - -c
+      - max_connections=50
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - temp_buffers=8MB
+      # --- WAL / checkpoint ---
+      - -c
+      - wal_compression=on
+      - -c
+      - max_wal_size=1GB
+      - -c
+      - min_wal_size=256MB
+      - -c
+      - checkpoint_completion_target=0.9
+      # --- segurança ---
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - ssl=off
+      # --- observabilidade ---
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=10000
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=500ms
+      - -c
+      - log_checkpoints=on
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_temp_files=0
+      - -c
+      - log_line_prefix=%m [%p] %q%u@%d 
+      - -c
+      - deadlock_timeout=1s
+      # --- timeouts padrão (app_user sobrescreve para 5s/10s) ---
+      - -c
+      - idle_in_transaction_session_timeout=30s
+      - -c
+      - statement_timeout=15s
+      # --- locale/otimização ---
+      - -c
+      - timezone=${POSTGREGO_TZ:-UTC}
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - default_text_search_config=${POSTGREGO_FTS_CONFIG:-pg_catalog.english}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    # Apenas as senhas do banco vão para o container. jwt_secret e service_key
+    # NÃO são montados aqui (ficam só no core-api).
+    # Nota: app_user_password/service_role_password também são secrets do
+    # core-api apontando para ./secrets-api. O namespace de secrets é único no
+    # projeto, então as fontes do Postgres usam nomes distintos + target para
+    # manter os caminhos esperados em /run/secrets.
+    secrets:
+      - postgres_password
+      - migrator_password
+      - backup_role_password
+      - source: pg_app_user_password
+        target: app_user_password
+      - source: pg_service_role_password
+        target: service_role_password
+    tmpfs:
+      # Compatível com Swarm (substitui shm_size).
+      - /dev/shm:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    # Mínimo exigido pelo entrypoint oficial (chown/chmod do PGDATA e gosu para
+    # o usuário postgres). Verificado com `docker run` descartável: initdb e
+    # "database system is ready to accept connections" com estas caps.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    networks:
+      - net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 1g
+    cpus: 2.0
+    logging: *default-logging
+
+  core-api:
+    # Perfil "api": não sobe junto do postgres.
+    #   docker compose --profile api up -d core-api
+    #   ./scripts/pg.sh up   (sobe os dois)
+    profiles: ["api"]
+    build:
+      context: ./core-api
+      args:
+        VERSION: ${POSTGREGO_VERSION:-dev}
+    image: ${POSTGREGO_IMAGE:-postgrego/core-api}:${POSTGREGO_VERSION:-dev}
+    container_name: ${POSTGREGO_PROJECT:-postgrego}-core-api
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CORE_API_LISTEN: ":8080"
+      CORE_API_DB_HOST: postgres
+      CORE_API_DB_PORT: "5432"
+      CORE_API_DB_NAME: postgres
+      CORE_API_STORAGE_ROOT: /data/storage
+      CORE_API_MAX_UPLOAD: ${POSTGREGO_MAX_UPLOAD:-134217728}
+      # `-` (não `:-`): um valor explicitamente vazio desliga o manifesto.
+      CORE_API_MANIFEST: ${POSTGREGO_MANIFEST-/etc/postgrego/example.json}
+      CORE_API_TRUSTED_ORIGINS: ${POSTGREGO_TRUSTED_ORIGINS:-http://localhost:8080}
+      CORE_API_PUBLIC_URL: ${POSTGREGO_PUBLIC_URL:-http://localhost:8080}
+      CORE_API_LOGIN_MAX: ${CORE_API_LOGIN_MAX:-5}
+      CORE_API_LOGIN_IP_MAX: ${CORE_API_LOGIN_IP_MAX:-30}
+      CORE_API_LOGIN_WINDOW: ${CORE_API_LOGIN_WINDOW:-15m}
+      CORE_API_HASH_CONCURRENCY: ${CORE_API_HASH_CONCURRENCY:-2}
+      CORE_API_HASH_QUEUE_TIMEOUT: ${CORE_API_HASH_QUEUE_TIMEOUT:-2s}
+      CORE_API_TRUSTED_PROXIES: ${CORE_API_TRUSTED_PROXIES:-127.0.0.1/32}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+      GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-}
+      OAUTH_APP_URL: ${OAUTH_APP_URL:-http://localhost:8080}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-25}
+      SMTP_FROM: ${SMTP_FROM:-noreply@example.com}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Postgrego}
+      GOMEMLIMIT: 150MiB
+      GOTRACEBACK: single
+    volumes:
+      # Storage: o bootstrap ajusta o owner para 65532 (uid nonroot).
+      - storage:/data/storage
+      # Contrato de dados do projeto (fora do repo do template).
+      - ./manifests:/etc/postgrego:ro
+    # Porta loopback para desenvolvimento/smoke. Em produção o proxy fala com
+    # o core-api pela rede de borda; a publicação local pode ser removida em
+    # um override.
+    ports:
+      - "127.0.0.1:${POSTGREGO_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    # Segredos como arquivo. Os arquivos em ./secrets-api são 0440 root:65532,
+    # exatamente o uid/gid do usuário nonroot do distroless.
+    secrets:
+      - app_user_password
+      - service_role_password
+      - jwt_secret
+      - service_key
+      - google_client_secret
+    networks:
+      net: {}
+      edge:
+        ipv4_address: ${CORE_API_EDGE_IP:-172.30.0.10}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/core-api", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    logging: *default-logging
+
+secrets:
+  # Postgres: somente as senhas do banco (montadas em /run/secrets).
+  postgres_password:
+    file: ./secrets/postgres_password
+  migrator_password:
+    file: ./secrets/migrator_password
+  backup_role_password:
+    file: ./secrets/backup_role_password
+  pg_app_user_password:
+    file: ./secrets/app_user_password
+  pg_service_role_password:
+    file: ./secrets/service_role_password
+  # core-api (uid 65532): arquivos 0440 em ./secrets-api.
+  app_user_password:
+    file: ./secrets-api/app_user_password
+  service_role_password:
+    file: ./secrets-api/service_role_password
+  jwt_secret:
+    file: ./secrets-api/jwt_secret
+  service_key:
+    file: ./secrets-api/service_key
+  google_client_secret:
+    file: ./secrets-api/google_client_secret
+
+# Volumes EXTERNOS de propósito: `docker compose down -v` NÃO os remove.
+#   - pgdata: banco (recuperável pelo dump cifrado, mas não deve sumir por acidente)
+#   - storage: arquivos do produto (IRRECUPERÁVEL se a origem for desligada).
+#     Nunca pode ser apagado por engano.
+# Criação (scripts/bootstrap.sh faz isso; em host novo ou restauração):
+#   docker volume create ${POSTGREGO_PROJECT:-postgrego}_pgdata
+#   docker volume create ${POSTGREGO_PROJECT:-postgrego}_storage
+volumes:
+  pgdata:
+    name: ${POSTGREGO_PROJECT:-postgrego}_pgdata
+    external: true
+  storage:
+    name: ${POSTGREGO_PROJECT:-postgrego}_storage
+    external: true
+
+networks:
+  net:
+    name: ${POSTGREGO_PROJECT:-postgrego}_net
+    internal: true
+  # Borda host-only para o proxy (Caddy/nginx): sem saída para internet.
+  # Sub-rede e IP são parametrizados para permitir dois stacks no mesmo host.
+  edge:
+    name: ${POSTGREGO_PROJECT:-postgrego}_edge
+    ipam:
+      config:
+        - subnet: ${POSTGREGO_EDGE_SUBNET:-172.30.0.0/24}

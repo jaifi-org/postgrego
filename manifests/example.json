@@ -1,0 +1,20 @@
+{
+  "name": "example",
+  "schema": "app",
+  "tables": {
+    "items": {
+      "pk": "id",
+      "has_user": true,
+      "readable": ["id", "tenant_id", "name", "status", "user_id", "created_at", "updated_at"],
+      "writable": ["name", "status"],
+      "filterable": ["id", "name", "status", "user_id", "created_at"],
+      "orderable": ["created_at", "name"],
+      "read_roles": ["owner", "admin", "member"],
+      "write_roles": ["owner", "admin"]
+    }
+  },
+  "buckets": {
+    "docs": { "public": false },
+    "brand": { "public": true }
+  }
+}

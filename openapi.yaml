@@ -1,0 +1,2355 @@
+openapi: 3.1.0
+
+info:
+  title: Postgrego core-api
+  version: 0.1.0
+  summary: Identity, generic data access, file storage and change events on top of PostgreSQL.
+  description: |
+    `core-api` is the single backend of a Postgrego deployment. It exposes user
+    authentication (password and Google OAuth), a generic Auto-CRUD over the
+    tables declared in the deployment's JSON manifest (`CORE_API_MANIFEST`),
+    a content-addressed file volume with private/public buckets and signed
+    links, service-key administration of users/tenants, and a Server-Sent
+    Events stream of row changes.
+
+    Three ways to authenticate exist, all carried in the same
+    `Authorization: Bearer <token>` header:
+
+    * **User JWT** (`bearerAuth`) — short-lived access token (15 minutes by
+      default) issued by `/auth/login` or by the Google OAuth callback. The
+      tenant, role and user id come from the token itself; the client cannot
+      choose them.
+    * **Service key** (`serviceKey`) — long-lived shared secret configured on
+      the server. It is *not* a user token: it skips tenant/role checks, is the
+      only credential accepted by `/admin/*`, and needs `X-Tenant-ID` on data
+      and file calls. It must never reach a browser, a mobile app bundle or a
+      public URL.
+    * **Signed path token** — HMAC token in the query string, valid only for
+      one file path and one short TTL, accepted by `/signed/files/...`.
+
+    This document describes the HTTP surface, not the deployment data model.
+    Tables, columns, buckets, allowed roles and which columns are filterable
+    or orderable are defined per deployment in the manifest; the generic
+    `Record` schema below reflects that.
+
+    Errors are always `{"error": "<human message>", "code": "<stable code>"}`
+    with the HTTP status carrying the category. Branch on `code`, never on the
+    human text (which is Portuguese and may change).
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: http://localhost:8080
+    description: Default listen address of the API when run locally.
+
+tags:
+  - name: Health
+    description: Unauthenticated health probe.
+  - name: Auth
+    description: Password sessions, refresh rotation, password recovery and session introspection.
+  - name: OAuth
+    description: Browser redirect flow for "Sign in with Google".
+  - name: Data
+    description: |
+      Generic Auto-CRUD driven by the deployment manifest. Table names,
+      readable/writable/filterable/orderable columns, `read_roles` and
+      `write_roles` are deployment configuration, not part of this document.
+      `tenant_id` is server-controlled: it comes from the JWT for user calls
+      and from `X-Tenant-ID` for service-key calls, never from the body or
+      query string (a service call with `X-Tenant-ID: *` may set it
+      explicitly in the body).
+  - name: Files
+    description: |
+      Blob storage on a local volume plus metadata in `core.files`. Buckets
+      come from the manifest; whether a bucket is public is a manifest flag.
+      The content type is detected from the bytes on upload and re-sniffed on
+      download; the client's `Content-Type` is never trusted. Active content
+      (HTML, SVG, XML, JavaScript) is downgraded to
+      `application/octet-stream` and served as an attachment with a
+      restrictive `Content-Security-Policy`.
+  - name: Admin
+    description: |
+      Identity administration with the service key. These routes never accept
+      a user JWT. Every mutation is written to `core.audit_logs` on a
+      best-effort basis.
+  - name: Events
+    description: |
+      Experimental Server-Sent Events stream of row changes for the caller's
+      tenant. Best effort: no replay and no `Last-Event-ID` support, slow
+      subscribers lose frames, and events are only emitted for tables the
+      manifest marks as tenant-scoped and single-row. Not covered by a
+      stability promise.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Check that the API and the database are up
+      description: |
+        Pings PostgreSQL with a 1 second timeout and returns the build version.
+        Public on purpose so orchestrators and load balancers can probe it.
+      security: []
+      responses:
+        '200':
+          description: Database reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                status: ok
+                version: dev
+                time: '2026-12-13T12:00:00Z'
+        '503':
+          description: Database ping failed (`db_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: banco indisponível
+                code: db_unavailable
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Exchange e-mail and password for a session
+      description: |
+        Verifies the password (Argon2id; legacy bcrypt hashes are upgraded on
+        successful login) and issues a session with a 15 minute
+        access token and a rotating refresh token (30 days). If the user
+        belongs to more than one tenant, `tenant_id` selects which membership
+        becomes the active tenant; without it the first membership is used.
+
+        The body is decoded strictly: unknown JSON fields are rejected. Failed
+        attempts are rate limited per e-mail and per IP; a burst returns `429`
+        with `Retry-After`. Password hashing is concurrency-limited, so a
+        saturated server can return `503 hash_busy` with `Retry-After: 1`.
+        Invalid credentials and a disabled account are only distinguished
+        after the password is verified.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: admin@example.com
+              password: change-me-please
+      responses:
+        '200':
+          description: Authenticated. Contains the tokens and the user's memberships.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Invalid e-mail or password (`invalid_credentials`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Account disabled (`account_disabled`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate a refresh token and get a new session
+      description: |
+        Refresh tokens are single-use and rotate. Two uses within 10 seconds
+        are treated as concurrent tabs and tolerated; a later reuse revokes the
+        whole token family and the caller must log in again. The old refresh
+        token is invalid as soon as this call succeeds.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: New session. Store the new refresh token and discard the old one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Unknown, expired, revoked or reused refresh token (`invalid_token`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The account or its tenant is no longer active (`account_disabled`, `forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Revoke the refresh-token family
+      description: |
+        Revokes every refresh token derived from the presented token. The call
+        is idempotent and always returns `204` when a syntactically present
+        token is supplied, even if it was already invalid; database failures are
+        logged, not surfaced. Access tokens already issued remain valid until
+        they expire (at most 15 minutes), because JWT validation is stateless
+        apart from the session check.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '204':
+          description: Refresh-token family revoked (or already gone).
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentSession
+      summary: Describe the authenticated user and active tenant
+      description: |
+        User tokens only; a service key gets `400 bad_request` because there is
+        no user behind it. The returned `tenant` is the tenant/role embedded in
+        the access token (not necessarily the first membership).
+
+        Note that `access_token`, `refresh_token` and `expires_in` are empty/zero
+        in this response: it reports identity, it does not mint tokens. Call
+        `/auth/refresh` for a new session.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Identity, active tenant and all memberships.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Account disabled or no active membership (`account_disabled`, `forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /auth/password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change the password of the authenticated user
+      description: |
+        Requires the current password and a new one with at least 8 characters.
+        On success every refresh token of the user is revoked in the same
+        transaction and the local session cache is invalidated. The access
+        token in hand stays valid until it expires.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password changed and refresh tokens revoked.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Current password is wrong (`wrong_password`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /auth/forgot:
+    post:
+      tags: [Auth]
+      operationId: forgotPassword
+      summary: Request a password-reset e-mail
+      description: |
+        Always answers `202 {"ok":true}` — whether the address exists, whether
+        SMTP is configured, and whether the per-IP/per-address rate limit was
+        hit. That is deliberate: the endpoint must not be an account
+        enumeration oracle. When SMTP is configured, the message contains a
+        link with a one-hour single-use token pointing at the app.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForgotPasswordRequest'
+      responses:
+        '202':
+          description: Request accepted. No information about the account is disclosed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+              example:
+                ok: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /auth/reset:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: Set a new password using a reset token
+      description: |
+        Consumes the token from the e-mail link. The new password must have at
+        least 8 characters; existing refresh tokens are revoked by the reset
+        flow.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+      responses:
+        '200':
+          description: Password replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+              example:
+                ok: true
+        '400':
+          description: Malformed body (`bad_request`), password shorter than 8 characters, or a bad/expired token (`reset_invalid`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/oauth/google/start:
+    get:
+      tags: [OAuth]
+      operationId: startGoogleOAuth
+      summary: Begin the Google OAuth redirect flow
+      description: |
+        Creates a single-use `state` plus PKCE verifier server-side, binds the
+        state to the browser with an `HttpOnly` cookie (`glogin_state`, scope
+        `/auth/oauth/google`, 10 minutes), and redirects to Google with
+        `prompt=select_account`.
+
+        If the feature is not configured, or state/PKCE cannot be created, the
+        response is still a redirect, now to `<app>/auth?error=<code>` with
+        codes such as `oauth_nao_configurado` and `oauth_indisponivel`. Rate
+        limiting by IP returns a JSON `429` instead of a redirect.
+      security: []
+      responses:
+        '302':
+          description: Redirect to Google's authorization endpoint, or to the app error page when OAuth is unavailable.
+          headers:
+            Location:
+              description: Google authorization URL, or `<app>/auth?error=<code>`.
+              schema:
+                type: string
+                format: uri
+            Set-Cookie:
+              description: '`glogin_state=<state>; Path=/auth/oauth/google; HttpOnly; SameSite=Lax` (plus `Secure` on HTTPS).'
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/oauth/google/callback:
+    get:
+      tags: [OAuth]
+      operationId: googleOAuthCallback
+      summary: Finish the Google OAuth flow
+      description: |
+        Validates the `state` against the browser cookie, consumes the stored
+        PKCE verifier, exchanges the authorization code at Google, verifies the
+        `id_token` signature (RS256 via JWKS), issuer, audience, expiry and the
+        verified e-mail claim, then issues a session.
+
+        On success the browser is redirected to
+        `<app>/auth#access_token=...&refresh_token=...&expires_in=...&token_type=bearer`.
+        Tokens travel in the URL fragment so they are not sent to the server
+        and do not land in access logs. On failure the redirect is
+        `<app>/auth?error=<code>` with codes such as `state_invalido`,
+        `conta_nao_encontrada`, `conta_nao_verificada`, `conta_desabilitada`,
+        `sem_escritorio`, `audiencia_invalida`.
+      security: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          description: Opaque state previously issued by `/auth/oauth/google/start`. Must match the `glogin_state` cookie.
+          schema:
+            type: string
+        - name: code
+          in: query
+          required: false
+          description: Authorization code from Google.
+          schema:
+            type: string
+        - name: error
+          in: query
+          required: false
+          description: Error code returned by Google (for example `access_denied`). Any value short-circuits to `<app>/auth?error=google_<value>`.
+          schema:
+            type: string
+      responses:
+        '302':
+          description: Redirect to the app with the session in the fragment, or to the app error page.
+          headers:
+            Location:
+              description: '<app>/auth#access_token=...&refresh_token=...&expires_in=...&token_type=bearer` or `<app>/auth?error=<code>`.'
+              schema:
+                type: string
+                format: uri
+            Set-Cookie:
+              description: Clears `glogin_state` (Max-Age=0).
+              schema:
+                type: string
+
+  /api/data/{table}:
+    parameters:
+      - $ref: '#/components/parameters/Table'
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Data]
+      operationId: listRecords
+      summary: List rows of a manifest table
+      description: |
+        Returns a JSON array of rows projected to the readable columns. A user
+        JWT is always scoped to its tenant, and the role must be allowed by the
+        table's `read_roles`. A service key must send `X-Tenant-ID`
+        (`*` means no tenant filter: cross-tenant read).
+
+        With `count=exact` the total is computed and exposed in `X-Total-Count`
+        and `Content-Range`; `head=true` skips fetching rows and returns `[]`,
+        which is useful to read only those headers.
+
+        Column allowlists apply to `select`, filters and `order`. Filters use
+        the `<operator>.<column>` query syntax documented in the `eq.<column>`
+        and sibling parameters. Embedded relations (`select=a(b)`) are
+        deliberately unsupported; every column is validated against the
+        manifest before it reaches SQL.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/Select'
+        - $ref: '#/components/parameters/Order'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+        - $ref: '#/components/parameters/Count'
+        - $ref: '#/components/parameters/Head'
+        - $ref: '#/components/parameters/FilterEq'
+        - $ref: '#/components/parameters/FilterNeq'
+        - $ref: '#/components/parameters/FilterGt'
+        - $ref: '#/components/parameters/FilterGte'
+        - $ref: '#/components/parameters/FilterLt'
+        - $ref: '#/components/parameters/FilterLte'
+        - $ref: '#/components/parameters/FilterLike'
+        - $ref: '#/components/parameters/FilterIlike'
+        - $ref: '#/components/parameters/FilterIn'
+        - $ref: '#/components/parameters/FilterIs'
+        - $ref: '#/components/parameters/FilterContains'
+        - $ref: '#/components/parameters/OrFilter'
+      responses:
+        '200':
+          description: Array of rows (possibly empty).
+          headers:
+            X-Total-Count:
+              description: Total number of matching rows. Only present when `count=exact`.
+              schema:
+                type: integer
+            Content-Range:
+              description: '"<first>-<last>/<total>", or "*/<total>" when the page is empty. Only present when `count=exact`.'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Record'
+        '400':
+          description: Unknown/invalid query option, filter on a non-filterable column, bad `limit`/`offset`, or a global table requested without the cross-tenant scope (`bad_query`, `bad_request`, `global_table`, `schema_mismatch`, `timeout`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to read this table (`forbidden_role`), tenant inactive, or a non-service caller on a service-only table.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Table is not exposed by the manifest (`unknown_table`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+    post:
+      tags: [Data]
+      operationId: createRecords
+      summary: Insert one row or a batch of rows
+      description: |
+        The body is either a single object or an array of 1 to 500 objects
+        (4 MiB limit). `tenant_id` and, when the table declares it, `user_id`
+        are injected server-side for user calls; a service call with
+        `X-Tenant-ID: *` must supply them in the body. Unknown or non-writable
+        columns fail the whole request before any insert.
+
+        `on_conflict=<columns>` turns the insert into an upsert; with
+        `ignore_duplicates=true` duplicates are skipped instead (`null` is
+        returned for a skipped single object, omitted for skipped array
+        entries). Upserts never update across tenants: the conflict target is
+        additionally constrained to the same `tenant_id`.
+
+        There is no `Prefer: return=minimal` switch; the inserted rows are
+        always returned. A batch is executed row by row in one transaction.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/OnConflict'
+        - $ref: '#/components/parameters/IgnoreDuplicates'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/Record'
+                - type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    $ref: '#/components/schemas/Record'
+            example:
+              name: Demo item
+              status: active
+      responses:
+        '201':
+          description: 'Inserted row, array of inserted rows, or `null` when a single insert was skipped by `ignore_duplicates`.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Record'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/Record'
+                  - type: 'null'
+        '400':
+          description: Malformed body, empty body, more than 500 rows, non-writable column, bad `on_conflict`, missing tenant/user for cross-tenant calls (`bad_request`, `empty_body`, `bad_column`, `bad_value`, `missing_tenant`, `missing_user`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to write this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Table is not exposed by the manifest (`unknown_table`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    patch:
+      tags: [Data]
+      operationId: updateRecordsByFilter
+      summary: Update every row matching a filter
+      description: |
+        Bulk update with the same filter syntax as the list endpoint. At least
+        one user filter is required; without it the call fails with
+        `400 filter_required` unless `all=true` is passed explicitly (a server
+        escape hatch, not a browser pattern). The server-injected tenant filter
+        alone does not count as a filter for this rule.
+
+        Only writable columns are accepted; identity and primary-key columns
+        are rejected. All rows are updated in a single transaction and the
+        updated rows are returned.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/FilterEq'
+        - $ref: '#/components/parameters/FilterNeq'
+        - $ref: '#/components/parameters/FilterGt'
+        - $ref: '#/components/parameters/FilterGte'
+        - $ref: '#/components/parameters/FilterLt'
+        - $ref: '#/components/parameters/FilterLte'
+        - $ref: '#/components/parameters/FilterLike'
+        - $ref: '#/components/parameters/FilterIlike'
+        - $ref: '#/components/parameters/FilterIn'
+        - $ref: '#/components/parameters/FilterIs'
+        - $ref: '#/components/parameters/FilterContains'
+        - $ref: '#/components/parameters/OrFilter'
+        - $ref: '#/components/parameters/All'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Record'
+            example:
+              status: archived
+      responses:
+        '200':
+          description: Array of the updated rows (empty when nothing matched).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Record'
+        '400':
+          description: No filter (`filter_required`), empty body, non-writable column, or invalid filter (`bad_query`, `bad_column`, `bad_value`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to write this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Table is not exposed by the manifest (`unknown_table`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [Data]
+      operationId: deleteRecordsByFilter
+      summary: Delete every row matching a filter
+      description: |
+        Bulk delete with the same rules as the bulk update: a user filter (or
+        an explicit `all=true`) is mandatory and the server-injected tenant
+        filter alone is not enough. Returns the number of deleted rows.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/FilterEq'
+        - $ref: '#/components/parameters/FilterNeq'
+        - $ref: '#/components/parameters/FilterGt'
+        - $ref: '#/components/parameters/FilterGte'
+        - $ref: '#/components/parameters/FilterLt'
+        - $ref: '#/components/parameters/FilterLte'
+        - $ref: '#/components/parameters/FilterLike'
+        - $ref: '#/components/parameters/FilterIlike'
+        - $ref: '#/components/parameters/FilterIn'
+        - $ref: '#/components/parameters/FilterIs'
+        - $ref: '#/components/parameters/FilterContains'
+        - $ref: '#/components/parameters/OrFilter'
+        - $ref: '#/components/parameters/All'
+      responses:
+        '200':
+          description: Deletion result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletedCount'
+              example:
+                deleted: 2
+        '400':
+          description: No filter (`filter_required`) or invalid filter (`bad_query`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to write this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Table is not exposed by the manifest (`unknown_table`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/data/{table}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Table'
+      - $ref: '#/components/parameters/RecordId'
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Data]
+      operationId: getRecord
+      summary: Fetch one row by primary key
+      description: |
+        Looks the row up by the table's manifest primary key, always adding the
+        caller's tenant filter for user calls, so another tenant's id is
+        indistinguishable from a missing one. Tables declared with a composite
+        primary key (`no_single`) reject this route with `400 no_single`.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      responses:
+        '200':
+          description: The row, projected to readable columns.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to read this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Row not found or not visible to this tenant (`not_found`); table not exposed (`unknown_table`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Data]
+      operationId: updateRecord
+      summary: Update one row by primary key
+      description: |
+        Updates only the writable columns present in the body and returns the
+        resulting row. The tenant filter is appended server-side for user
+        calls, so a row of another tenant yields `404`. Missing row, composite
+        primary key and non-writable columns are rejected before SQL runs.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Record'
+            example:
+              status: archived
+      responses:
+        '200':
+          description: The updated row.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '400':
+          description: Empty or malformed body, non-writable column (`bad_column`, `bad_value`), or composite primary key (`no_single`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to write this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Row not found (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [Data]
+      operationId: deleteRecord
+      summary: Delete one row by primary key
+      description: |
+        Deletes the row and returns `204`. A row belonging to another tenant is
+        reported as `404`, never as `403`, to avoid revealing existence.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      responses:
+        '204':
+          description: Row deleted.
+        '400':
+          description: Composite primary key (`no_single`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Role not allowed to write this table (`forbidden_role`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Row not found (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/files/{bucket}/{path}:
+    parameters:
+      - $ref: '#/components/parameters/Bucket'
+      - $ref: '#/components/parameters/FilePath'
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Files]
+      operationId: downloadFile
+      summary: Download a private file with a session
+      description: |
+        Resolves the file in `core.files` for the caller's tenant and streams it
+        from disk. Range requests are supported. No `Content-Type` is trusted
+        from upload time: the first bytes are sniffed again on every download.
+        Active content (HTML/SVG/JS/XML) is served as
+        `application/octet-stream` with `Content-Disposition: attachment` and
+        `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors
+        'none'`. Adding any `download` query value forces an attachment for
+        safe types too.
+
+        With a user token the lookup is scoped to the token's tenant. With the
+        service key an explicit `X-Tenant-ID` also scopes the lookup; only
+        `X-Tenant-ID: *` is cross-tenant.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/Download'
+        - $ref: '#/components/parameters/RangeHeader'
+      responses:
+        '200':
+          description: File contents.
+          headers:
+            Content-Type:
+              description: Sniffed media type (never the uploader's header).
+              schema:
+                type: string
+            Content-Disposition:
+              description: Present as `attachment` for active content or when `download` was supplied.
+              schema:
+                type: string
+            Cache-Control:
+              description: '`private, max-age=300` unless already set.'
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial content for a Range request.
+          headers:
+            Content-Range:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid or empty path (`bad_path`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Bucket not in the manifest (`unknown_bucket`) or file not found for this tenant (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [Files]
+      operationId: uploadFile
+      summary: Upload (or overwrite) a file
+      description: |
+        Streams the raw request body to a staged file and only then records
+        metadata, so slow uploads do not hold database connections. The
+        content type is detected from the bytes; the client header is ignored.
+        Uploads are capped by `CORE_API_MAX_UPLOAD` (64 MiB by default) and by
+        a small concurrency gate (4 simultaneous bodies) that returns
+        `503 upload_busy` instead of queueing.
+
+        Storage paths are globally unique per bucket, so callers should prefix
+        the path with the tenant id. Overwriting a path owned by another tenant
+        returns `409 conflict` without disclosing anything. A concurrent write
+        to the same path returns `409 busy`. On success the previous blob is
+        kept as a `.bak` version and the metadata is upserted.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      requestBody:
+        required: true
+        description: Raw file bytes. `Content-Type` is advisory only.
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '201':
+          description: File stored and metadata upserted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          description: Invalid path, unreadable body, or missing tenant for a service call (`bad_path`, `bad_upload`, `missing_tenant`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Bucket not in the manifest (`unknown_bucket`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Path belongs to another tenant (`conflict`) or another write is in progress (`busy`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '503':
+          description: Upload gate or database pool saturated (`upload_busy`, `unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Files]
+      operationId: deleteFile
+      summary: Soft-delete a file
+      description: |
+        Marks the metadata row as deleted; the blob stays on disk for audit and
+        manual recovery. Only the tenant that owns the file can delete it.
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      responses:
+        '204':
+          description: File marked as deleted.
+        '400':
+          description: Invalid path or missing tenant for a service call (`bad_path`, `missing_tenant`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Bucket unknown or file not found for this tenant (`unknown_bucket`, `not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/files/sign/{bucket}/{path}:
+    parameters:
+      - $ref: '#/components/parameters/Bucket'
+      - $ref: '#/components/parameters/FilePath'
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    post:
+      tags: [Files]
+      operationId: createSignedURL
+      summary: Mint a temporary signed download link
+      description: |
+        Checks that the file exists for the caller's tenant and returns an
+        absolute URL containing an HMAC token bound to `bucket/path`. With the
+        service key an explicit `X-Tenant-ID` also scopes the existence check;
+        only `X-Tenant-ID: *` is cross-tenant. The link works without a session until it expires. TTL
+        defaults to 60 seconds, is chosen with `expires` (seconds) and is
+        clamped to one hour. The host
+        is `CORE_API_PUBLIC_URL` when configured, otherwise derived from the
+        request (`X-Forwarded-Proto`/`Host`).
+      security:
+        - bearerAuth: []
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/Expires'
+      responses:
+        '200':
+          description: Signed link and its TTL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignedURL'
+              example:
+                signedUrl: http://localhost:8080/signed/files/docs/6f1e.../demo.txt?token=...
+                expiresIn: 60
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Bucket unknown or file not found for this tenant (`unknown_bucket`, `not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /public/files/{bucket}/{path}:
+    parameters:
+      - $ref: '#/components/parameters/Bucket'
+      - $ref: '#/components/parameters/FilePath'
+    get:
+      tags: [Files]
+      operationId: downloadPublicFile
+      summary: Download a file from a public bucket
+      description: |
+        No authentication. Only buckets flagged `public` in the manifest are
+        served here; for a private bucket the answer is the same `404` as for a
+        missing file, so bucket privacy is not leaked. The response allows any
+        origin and is cacheable for an hour. The same content sniffing and
+        active-content downgrade used by the private route applies.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Download'
+        - $ref: '#/components/parameters/RangeHeader'
+      responses:
+        '200':
+          description: File contents.
+          headers:
+            Access-Control-Allow-Origin:
+              description: Always `*`.
+              schema:
+                type: string
+            Cache-Control:
+              description: '`public, max-age=3600`.'
+              schema:
+                type: string
+            Content-Type:
+              description: Sniffed media type.
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial content for a Range request.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid or empty path (`bad_path`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Bucket unknown, bucket not public, or file missing (`unknown_bucket`, `not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /signed/files/{bucket}/{path}:
+    parameters:
+      - $ref: '#/components/parameters/Bucket'
+      - $ref: '#/components/parameters/FilePath'
+    get:
+      tags: [Files]
+      operationId: downloadSignedFile
+      summary: Download a file using a signed link
+      description: |
+        No session: the HMAC token in `token` is the only credential and it is
+        bound to this exact `bucket/path`. The signature is checked before the
+        file record is looked up; a bad or expired token returns `403
+        invalid_signature`. The token is not single-use.
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          description: HMAC token returned by `/api/files/sign/{bucket}/{path}`.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Download'
+        - $ref: '#/components/parameters/RangeHeader'
+      responses:
+        '200':
+          description: File contents.
+          headers:
+            Cache-Control:
+              description: '`private, max-age=60`.'
+              schema:
+                type: string
+            Content-Type:
+              description: Sniffed media type.
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial content for a Range request.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid or empty path (`bad_path`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Missing, tampered or expired signature (`invalid_signature`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Bucket unknown or file deleted/missing (`unknown_bucket`, `not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /admin/users:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Admin]
+      operationId: adminListUsers
+      summary: List users (platform or per tenant)
+      description: |
+        Service key only. Without `tenant_id` this lists every user on the
+        platform, newest first, and each entry has no `role`. With
+        `tenant_id` only members of that tenant are returned and the total is
+        counted with the same join, so `total` matches the page. `page` starts
+        at 1 and `perPage` defaults to 50 with a hard maximum of 1000.
+
+        Disabled state is derived from the ban column that the API exposes as
+        `banned_until`.
+      security:
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+        - $ref: '#/components/parameters/TenantIdQuery'
+      responses:
+        '200':
+          description: Page of users and the total count.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserList'
+        '400':
+          description: Malformed `tenant_id` (`bad_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags: [Admin]
+      operationId: adminCreateUser
+      summary: Create a user
+      description: |
+        Service key only. Creates the identity and optionally a personal tenant
+        owned by the user (`create_tenant: true`, with the tenant id equal to
+        the user id) or an explicit membership (`tenant_id` plus `role`).
+        Without either, the user exists but cannot log in to a tenant until a
+        membership is added.
+
+        E-mail is lowercased and trimmed, the password is optional (an account
+        without one can only use OAuth until a password is set) and must have
+        at least 8 characters when present. `email_confirm` marks the address
+        verified immediately. Unknown JSON fields are rejected. The mutation is
+        audited.
+      security:
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+            example:
+              email: admin@example.com
+              password: change-me-please
+              email_confirm: true
+              name: Admin
+              create_tenant: true
+              role: owner
+      responses:
+        '201':
+          description: User created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          description: Invalid e-mail/password/role or malformed body (`bad_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: E-mail already registered (`email_exists`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /admin/users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: User UUID.
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Admin]
+      operationId: adminGetUser
+      summary: Fetch a user by id
+      description: Service key only. Returns the identity record (no memberships list).
+      security:
+        - serviceKey: []
+      responses:
+        '200':
+          description: The user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: User not found (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Admin]
+      operationId: adminUpdateUser
+      summary: Update a user, change the password or ban/unban
+      description: |
+        Service key only. Partial update of e-mail, password, name and ban
+        state. `ban_duration` follows the historical shape: `"none"` or an
+        empty string clears the ban, any other value (for example
+        `"permanent"` or `"24h"`) disables the account immediately — the
+        duration string is not parsed, the column only records disabled/not
+        disabled.
+
+        Setting a password or applying a ban revokes the user's refresh tokens
+        in the same transaction; the in-process session cache is also
+        invalidated, so the next request sees the new state. At least one
+        field must be present.
+      security:
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchUserRequest'
+            example:
+              ban_duration: permanent
+      responses:
+        '200':
+          description: Updated user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          description: Nothing to update, invalid e-mail/password, or malformed body (`bad_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: User not found (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: E-mail already registered (`email_exists`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Admin]
+      operationId: adminDeleteUser
+      summary: Delete a user
+      description: |
+        Service key only. A tenant owner cannot be deleted — the API answers
+        `409 owns_tenant` and asks you to disable the account instead, because
+        deleting the owner would orphan the tenant. Author references
+        (`created_by`) are nulled first, refresh tokens and memberships go with
+        the row, and the session cache is invalidated.
+      security:
+        - serviceKey: []
+      responses:
+        '204':
+          description: User deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: User not found (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: User owns a tenant (`owns_tenant`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /admin/tenants/{id}/users:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Tenant UUID.
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/UserHeader'
+    get:
+      tags: [Admin]
+      operationId: adminListTenantUsers
+      summary: List the users of a tenant, with their role
+      description: |
+        Service key only. Same pagination and filtering as
+        `GET /admin/users?tenant_id=...`, but each entry additionally carries
+        the user's `role` in that tenant. The read is recorded in the audit log
+        (best effort) to make cross-tenant inspection traceable.
+      security:
+        - serviceKey: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Page of tenant members and the total count.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantUserList'
+        '400':
+          description: Malformed tenant id (`bad_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not using the service key (`forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /events:
+    get:
+      tags: [Events]
+      operationId: streamEvents
+      summary: Stream row changes for the caller's tenant (experimental)
+      description: |
+        **Experimental.** User tokens only; a service key gets
+        `400 bad_request` because there is no tenant to subscribe to. The
+        response is `text/event-stream`: first `retry: 3000`, then one
+        `data: <json>` frame per change, plus `: ping` comments every ~20
+        seconds. Each frame is `{"schema","table","eventType","new","old"}`,
+        where `eventType` is `INSERT`, `UPDATE` or `DELETE`.
+
+        Delivery is best effort and at most once: there is no replay, no
+        `Last-Event-ID`, no acknowledgement, and a slow subscriber silently
+        drops frames (its channel is bounded). Events are emitted only for
+        manifest tables that are tenant-scoped and have a single-column primary
+        key; the payload is re-fetched from the database with the tenant filter
+        and projected to the readable columns, but no per-role check is done
+        here — do not publish tables whose readable columns contain secrets.
+        A DELETE frame carries only `old.id`.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Event stream. Keep the connection open; reconnect on drop.
+          headers:
+            Cache-Control:
+              description: '`no-cache, no-store`.'
+              schema:
+                type: string
+            X-Accel-Buffering:
+              description: '`no` (disables proxy buffering).'
+              schema:
+                type: string
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                retry: 3000
+
+                data: {"schema":"app","table":"items","eventType":"INSERT","new":{"id":"6f1e...","tenant_id":"..."},"old":null}
+
+        '400':
+          description: Caller is not a user token (`bad_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: Event hub disabled in this deployment (`events_off`), or session validation unavailable (`auth_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        User access token issued by `/auth/login`, `/auth/refresh` or the Google
+        OAuth callback. It is a signed JWT carrying user id, tenant id, role and
+        session id. Default lifetime is 15 minutes; the API also checks the
+        session against the database (with a 10 second in-process cache), so
+        disabled accounts and revoked sessions are rejected before the token
+        expires.
+    serviceKey:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Long-lived shared secret configured on the server (file read from
+        `CORE_API_SERVICE_KEY_FILE`, default `/run/secrets/service_key`). It uses
+        the same `Authorization: Bearer` header as user tokens, but it is a
+        separate credential: it never carries a user, is the only accepted
+        credential for `/admin/*`, and on data/file routes it must be paired
+        with `X-Tenant-ID` (`*` for cross-tenant).
+        **Never expose it to a browser, a mobile app or a public URL** — use a
+        user token for anything user-facing, and keep service-key calls on the
+        server side.
+
+  parameters:
+    Table:
+      name: table
+      in: path
+      required: true
+      description: Logical table name declared in the deployment manifest.
+      schema:
+        type: string
+    RecordId:
+      name: id
+      in: path
+      required: true
+      description: Primary-key value of the row. The key column name comes from the manifest (`pk`).
+      schema:
+        type: string
+    Bucket:
+      name: bucket
+      in: path
+      required: true
+      description: Bucket name declared in the deployment manifest.
+      schema:
+        type: string
+    FilePath:
+      name: path
+      in: path
+      required: true
+      description: |
+        Object path inside the bucket. May contain `/` (the Go route is a
+        wildcard), but must not be empty, must not escape the root (`..`) and
+        must not be absolute. Prefix it with the tenant id in practice, since
+        `core.files` is unique on `(bucket, path)`.
+      schema:
+        type: string
+    TenantHeader:
+      name: X-Tenant-ID
+      in: header
+      required: false
+      description: |
+        Service-key calls only. For data calls it scopes the query; `*` means
+        cross-tenant access (then `tenant_id`, and `user_id` when the table
+        declares it, must be in the body). For file upload/delete it is the
+        owner recorded in `core.files`; `*` derives the owner from the first
+        UUID segment of the path. It is required for those operations. File
+        downloads and signed-link creation with the service key do **not** use
+        this header and are cross-tenant by design — keep them on the server
+        side. Ignored for user JWTs, whose tenant always comes from the token.
+        Allowed by CORS, but browsers should never hold the service key.
+      schema:
+        type: string
+    UserHeader:
+      name: X-User-ID
+      in: header
+      required: false
+      description: |
+        Service-key calls only: acting user UUID. Used as the audit actor and
+        as `user_id` for manifest tables that declare `has_user`. Not listed in
+        the CORS allowlist, so browsers cannot set it. Do not use it to fake a
+        user session — it only affects denormalized ownership and audit, never
+        authentication or tenant scoping.
+      schema:
+        type: string
+        format: uuid
+    Select:
+      name: select
+      in: query
+      required: false
+      description: |
+        Comma-separated list of columns to return. `*` (or omitting it) returns
+        every readable column. A trailing `::type` cast is ignored. Columns not
+        readable in the manifest are rejected, and embedded relations
+        (`select=author(name)`) are not supported — use the explicit endpoints.
+      schema:
+        type: string
+    Order:
+      name: order
+      in: query
+      required: false
+      description: |
+        Sort specification: `column`, `column.asc`, `column.desc`, optionally
+        followed by `nullsfirst` or `nullslast` (for example
+        `created_at.desc.nullslast`). Repeat the parameter or comma-separate
+        multiple columns. Only columns listed as orderable in the manifest are
+        accepted.
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of rows to return. Defaults to 1000.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 1000
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Number of rows to skip.
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    Count:
+      name: count
+      in: query
+      required: false
+      description: Set to `exact` to also compute the total and emit `X-Total-Count` and `Content-Range`. Other values are ignored.
+      schema:
+        type: string
+        enum: [exact]
+    Head:
+      name: head
+      in: query
+      required: false
+      description: '`true` skips fetching rows (the body is `[]`) so only the count headers are read.'
+      schema:
+        type: boolean
+    All:
+      name: all
+      in: query
+      required: false
+      description: |
+        Server escape hatch for bulk update/delete without any user filter. Not
+        a browser pattern and not exposed by the bundled client. Without it, a
+        filterless bulk call fails with `filter_required`.
+      schema:
+        type: boolean
+    OnConflict:
+      name: on_conflict
+      in: query
+      required: false
+      description: Comma-separated conflict target for upserts (for example `id` or `tenant_id,slug`). Columns must be readable in the manifest.
+      schema:
+        type: string
+    IgnoreDuplicates:
+      name: ignore_duplicates
+      in: query
+      required: false
+      description: '`true` turns conflicting inserts into `ON CONFLICT DO NOTHING` instead of an upsert.'
+      schema:
+        type: boolean
+    FilterEq:
+      name: eq.<column>
+      in: query
+      required: false
+      description: |
+        Exact match. Replace `<column>` with a filterable column, for example
+        `eq.status=active`. Values are cast to the column type. Repeat the same
+        key only once: the first value is used.
+      schema:
+        type: string
+    FilterNeq:
+      name: neq.<column>
+      in: query
+      required: false
+      description: Not equal (`<>`). Replace `<column>` with a filterable column.
+      schema:
+        type: string
+    FilterGt:
+      name: gt.<column>
+      in: query
+      required: false
+      description: Greater than. Replace `<column>` with a filterable column.
+      schema:
+        type: string
+    FilterGte:
+      name: gte.<column>
+      in: query
+      required: false
+      description: Greater than or equal. Replace `<column>` with a filterable column.
+      schema:
+        type: string
+    FilterLt:
+      name: lt.<column>
+      in: query
+      required: false
+      description: Less than. Replace `<column>` with a filterable column.
+      schema:
+        type: string
+    FilterLte:
+      name: lte.<column>
+      in: query
+      required: false
+      description: Less than or equal. Replace `<column>` with a filterable column.
+      schema:
+        type: string
+    FilterLike:
+      name: like.<column>
+      in: query
+      required: false
+      description: SQL `LIKE` on the column's text representation; `%` and `_` are wildcards. Case sensitive.
+      schema:
+        type: string
+    FilterIlike:
+      name: ilike.<column>
+      in: query
+      required: false
+      description: Case-insensitive SQL `LIKE` on the column's text representation.
+      schema:
+        type: string
+    FilterIn:
+      name: in.<column>
+      in: query
+      required: false
+      description: |
+        Membership test. Send a comma-separated list
+        (`in.status=active,archived`) or repeat the parameter. Values are cast
+        to the column type; users pass through a UUID array cast.
+      schema:
+        type: string
+    FilterIs:
+      name: is.<column>
+      in: query
+      required: false
+      description: |
+        Null/boolean test. Allowed values: `null`, `notnull`, `true`, `false`;
+        `true`/`false` require a boolean column. Example: `is.deleted_at=null`.
+      schema:
+        type: string
+        enum: ['null', notnull, 'true', 'false']
+    FilterContains:
+      name: contains.<column>
+      in: query
+      required: false
+      description: |
+        JSON/array containment (`@>`). For `jsonb` columns send a JSON object or
+        array; for array columns send a JSON array. Example:
+        `contains.tags=["urgent"]`.
+      schema:
+        type: string
+    OrFilter:
+      name: or
+      in: query
+      required: false
+      description: |
+        OR group of conditions joined by commas, each as `column.operator.value`
+        (for example `status.eq.active,status.eq.pending`). Supports `eq`,
+        `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike` and `is`; `in` and
+        `contains` are rejected inside `or`. Columns must be filterable. The
+        group is ANDed with every other condition.
+      schema:
+        type: string
+    Page:
+      name: page
+      in: query
+      required: false
+      description: 1-based page number. Values below 1 are treated as 1.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PerPage:
+      name: perPage
+      in: query
+      required: false
+      description: Page size. Defaults to 50; values below 1 or above 1000 fall back to 50.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 50
+    TenantIdQuery:
+      name: tenant_id
+      in: query
+      required: false
+      description: Tenant UUID. When present, only members of that tenant are listed and the total uses the same membership filter.
+      schema:
+        type: string
+        format: uuid
+    Expires:
+      name: expires
+      in: query
+      required: false
+      description: Signed-link lifetime in seconds. Invalid or non-positive values fall back to 60; values above 3600 are clamped to one hour.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 3600
+        default: 60
+    Download:
+      name: download
+      in: query
+      required: false
+      description: 'Any non-empty value forces `Content-Disposition: attachment` (useful for safe types that would otherwise render inline).'
+      schema:
+        type: string
+    RangeHeader:
+      name: Range
+      in: header
+      required: false
+      description: Standard byte range (`bytes=0-1023`). Answered with `206` and `Content-Range`.
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Malformed request, invalid query/filter/body, or a route used with the wrong credential type.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'filtro não permitido: name'
+            code: bad_query
+    Unauthorized:
+      description: Missing, malformed or expired bearer credential (`unauthorized`, `invalid_token`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: token ausente
+            code: unauthorized
+    Forbidden:
+      description: Authenticated but not allowed — wrong role, disabled account, inactive tenant, or a user token on a service-only route.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: requer service key
+            code: forbidden
+    Conflict:
+      description: 'Unique/foreign-key/exclusion conflict, concurrent transaction conflict, or a path owned by another tenant (`conflict`, `conflict_retry`, `email_exists`, `busy`).'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: registro duplicado
+            code: conflict
+    TooLarge:
+      description: Upload exceeded `CORE_API_MAX_UPLOAD` (`too_large`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: upload excede o limite de 67108864 bytes
+            code: too_large
+    TooManyRequests:
+      description: Login, password-reset or OAuth-start rate limit exceeded (`too_many_attempts`).
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: muitas tentativas; tente novamente mais tarde
+            code: too_many_attempts
+    ServiceUnavailable:
+      description: Dependency unavailable or saturated (`db_unavailable`, `hash_busy`, `upload_busy`, `unavailable`, `auth_unavailable`, `events_off`).
+      headers:
+        Retry-After:
+          description: Present on `hash_busy`.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: tente novamente em instantes
+            code: hash_busy
+    GatewayTimeout:
+      description: Query cancelled by the database statement timeout (`timeout`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: consulta cancelada por timeout
+            code: timeout
+    InternalError:
+      description: Unexpected server error (`internal`, `storage_missing`). Details are logged, not returned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: erro interno
+            code: internal
+
+  schemas:
+    Error:
+      type: object
+      description: Every non-2xx JSON response uses this shape.
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Human-readable message in Portuguese. Do not parse or translate programmatically.
+        code:
+          type: string
+          description: Stable machine-readable code. Branch on this value.
+      additionalProperties: false
+
+    HealthStatus:
+      type: object
+      required: [status, version, time]
+      properties:
+        status:
+          type: string
+          const: ok
+        version:
+          type: string
+          description: Build version injected at link time (`dev` when not set).
+        time:
+          type: string
+          format: date-time
+          description: Server time in UTC at the moment of the check.
+      additionalProperties: false
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        tenant_id:
+          type: string
+          description: Optional tenant UUID. Selects the active membership when the user belongs to more than one tenant; an unknown or inactive tenant is rejected.
+      additionalProperties: false
+
+    RefreshTokenRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          description: Opaque refresh token from the last login/refresh.
+      additionalProperties: false
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+          format: password
+        new_password:
+          type: string
+          format: password
+          minLength: 8
+      additionalProperties: false
+
+    ForgotPasswordRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+      additionalProperties: false
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, password]
+      properties:
+        token:
+          type: string
+          description: Single-use token from the reset e-mail.
+        password:
+          type: string
+          format: password
+          minLength: 8
+      additionalProperties: false
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+      additionalProperties: false
+
+    User:
+      type: object
+      required: [id, email, name, email_verified]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          description: Display name. May be an empty string.
+        avatar_url:
+          type: string
+          description: Present only when a picture was captured (OAuth) or configured; omitted when empty.
+        email_verified:
+          type: boolean
+      additionalProperties: false
+
+    TenantInfo:
+      type: object
+      required: [id, name, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        role:
+          type: string
+          description: Role of the user inside this tenant.
+          enum: [owner, admin, member]
+      additionalProperties: false
+
+    Membership:
+      type: object
+      required: [tenant_id, tenant_name, role]
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+        tenant_name:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, member]
+      additionalProperties: false
+
+    Session:
+      type: object
+      required: [user, tenant, memberships]
+      description: |
+        Session envelope. `/auth/login` and `/auth/refresh` fill the tokens;
+        `/auth/me` returns the identity with empty token fields on purpose.
+      properties:
+        access_token:
+          type: string
+          description: Signed JWT for the `Authorization` header. 15 minutes by default.
+        refresh_token:
+          type: string
+          description: Opaque, rotating refresh token. 30 days by default; rotated on every use.
+        expires_in:
+          type: integer
+          description: Access-token lifetime in seconds.
+        user:
+          $ref: '#/components/schemas/User'
+        tenant:
+          $ref: '#/components/schemas/TenantInfo'
+        memberships:
+          type: array
+          description: Every tenant the user belongs to.
+          items:
+            $ref: '#/components/schemas/Membership'
+      additionalProperties: false
+
+    Record:
+      type: object
+      additionalProperties: true
+      description: |
+        A generic table row. The column set is deployment-specific and comes
+        from the manifest; readable columns are returned, writable columns are
+        accepted. `id` is the primary key by convention, but each table
+        declares its own `pk`. Identity columns (`tenant_id`, `user_id`,
+        `created_by`, `updated_by`, `created_at`) are server-controlled and are
+        rejected in bodies unless the caller is a `X-Tenant-ID: *` service call.
+      example:
+        id: 6f1e8a4e-7a2b-4c3d-9e10-1f2a3b4c5d6e
+        tenant_id: 0b9c2c4a-1111-2222-3333-444455556666
+        name: Demo item
+        status: active
+        created_at: '2026-12-13T12:00:00Z'
+
+    DeletedCount:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+
+    FileMetadata:
+      type: object
+      description: Metadata stored in `core.files` for a stored blob.
+      required: [id, bucket, path, mime_type, size_bytes, public, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        bucket:
+          type: string
+        path:
+          type: string
+        mime_type:
+          type: string
+          description: Media type detected from the content on upload (never the client header).
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          description: Hex SHA-256 of the stored bytes. Omitted when not known.
+        public:
+          type: boolean
+          description: Whether the bucket is public in the manifest.
+        created_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    SignedURL:
+      type: object
+      required: [signedUrl, expiresIn]
+      properties:
+        signedUrl:
+          type: string
+          format: uri
+          description: Absolute URL with the HMAC token for `/signed/files/...`.
+        expiresIn:
+          type: integer
+          description: Effective lifetime in seconds (clamped to 3600).
+          minimum: 1
+          maximum: 3600
+      additionalProperties: false
+
+    AdminUser:
+      type: object
+      description: |
+        Identity record returned by `/admin/*`. `banned_until` is the ban
+        timestamp (the API shows disabled state as `disabled`, derived from the
+        same column).
+      required: [id, email, email_verified, disabled, created_at, user_metadata]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          description: Omitted when the user has no name.
+        email_verified:
+          type: boolean
+        disabled:
+          type: boolean
+          description: True when a ban/disable timestamp is set.
+        banned_until:
+          type: [string, 'null']
+          format: date-time
+          description: When the ban was applied, or null when the account is active.
+        last_sign_in_at:
+          type: [string, 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        user_metadata:
+          type: object
+          description: 'Currently only echoes `{"name": "..."}`.'
+          additionalProperties:
+            type: string
+      additionalProperties: false
+
+    AdminTenantUser:
+      allOf:
+        - $ref: '#/components/schemas/AdminUser'
+        - type: object
+          required: [role]
+          properties:
+            role:
+              type: string
+              description: Role in the tenant that was queried.
+              enum: [owner, admin, member]
+          additionalProperties: false
+
+    UserEnvelope:
+      type: object
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/AdminUser'
+      additionalProperties: false
+
+    UserList:
+      type: object
+      required: [users, total]
+      properties:
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminUser'
+        total:
+          type: integer
+          format: int64
+          description: Total matching rows, counted with the same filter used for the page.
+      additionalProperties: false
+
+    TenantUserList:
+      type: object
+      required: [users, total]
+      properties:
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminTenantUser'
+        total:
+          type: integer
+          format: int64
+      additionalProperties: false
+
+    CreateUserRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Lowercased and trimmed by the server; must contain `@`.
+        password:
+          type: string
+          format: password
+          description: Optional. When present, at least 8 characters.
+        email_confirm:
+          type: boolean
+          description: Marks the address as verified immediately.
+          default: false
+        name:
+          type: string
+        user_metadata:
+          type: object
+          description: Alternative source for `name` when `name` is empty.
+          additionalProperties:
+            type: string
+        tenant_id:
+          type: string
+          format: uuid
+          description: Tenant to attach the user to. Ignored when `create_tenant` is true.
+        role:
+          type: string
+          enum: [owner, admin, member]
+          default: member
+          description: Role used for the membership when `tenant_id` is supplied.
+        create_tenant:
+          type: boolean
+          description: Creates a personal tenant whose id equals the new user id, with the user as owner.
+          default: false
+        plan:
+          type: string
+          description: Plan name stored on the created tenant (`essencial` when empty).
+      additionalProperties: false
+
+    PatchUserRequest:
+      type: object
+      description: At least one property must be present.
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          description: At least 8 characters. Revokes refresh tokens on change.
+        name:
+          type: string
+        user_metadata:
+          type: object
+          description: Used for `name` only when `name` is absent.
+          additionalProperties:
+            type: string
+        ban_duration:
+          type: string
+          description: '`none` or `""` unbans; any other string disables the account immediately. The value is stored in the audit log but not interpreted as a duration.'
+      additionalProperties: false

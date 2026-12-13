@@ -1,0 +1,25 @@
+# Segredos e configuração local
+secrets/
+secrets-api/
+.env
+
+# Dados e backups (nunca no Git)
+backups/
+*.age
+*.dump
+
+# Manifesto do produto: o template só versiona o example
+manifests/*.json
+!manifests/example.json
+
+# Artefatos de deploy/produto (histórico, smoke específico)
+deploy/
+
+# Build
+core-api/core-api
+core-api/bin/
+client/*.js
+__pycache__/
+*.pyc
+.DS_Store
+bin/
